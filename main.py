@@ -1,6 +1,8 @@
 # -*- coding: UTF-8 -*-
 from datetime import datetime, timedelta, time
 import json
+import random
+import time as time_mod
 import requests
 from config import location, data_config, notify_config, time_filter
 from dotenv import dotenv_values
@@ -11,7 +13,18 @@ logging.basicConfig(level=logging.INFO)
 
 config = dotenv_values(".env")
 
-platforms = config["PLATFORMS"].split(",")
+platforms = [p.strip() for p in config.get("PLATFORMS", "alumni").split(",") if p.strip()]
+
+# polling tier: normal=10min, vip5=5min, vip1=1min
+POLL_TIER = (config.get("POLL_TIER") or "normal").strip().lower()
+POLL_INTERVAL_SECONDS = {
+    "vip1": 60,
+    "vip5": 300,
+    "normal": 600,
+}.get(POLL_TIER, 600)
+
+# if auth expires / API not working, slow down a bit to avoid spamming
+ERROR_BACKOFF_SECONDS = 1800
 
 if "alumni" in platforms:
     alumni_header = {
@@ -52,17 +65,13 @@ end_date = datetime.strftime(today + timedelta(days=7), "%Y-%m-%d")
 START_TIME_OBJ = time(hour=time_filter["START"], minute=0)
 END_TIME_OBJ = time(hour=time_filter["END"], minute=0)
 
+# in-memory dedupe: avoid spamming the same slots repeatedly
+_last_notified = set()
+_last_maintain_notify_at = None
+
 
 def fetch_data(daterange):
-    """
-    Fetch data from the API and parse it to extract available slots.
-
-    Args:
-        daterange (dict): Contains the start and end date for fetching data.
-
-    Returns:
-        List: Contains the available slots in the specified time range.
-    """
+    """Fetch data from the API and parse it to extract available slots."""
     ava_slots = []
 
     for code, string in location.items():
@@ -78,20 +87,23 @@ def fetch_data(daterange):
 
             res = response.json()
 
-            if res["meta"]["code"] == 200:
+            # alumni API returns meta.code
+            if res.get("meta", {}).get("code") == 200:
                 ava_slots.extend(
                     parse_available_slots(res["data"]["facility_timeslots"], string)
                 )
             else:
-                # handle API expiration or other API issues
-                # print(res)
-                # send_mantain_notify()
-                break
+                # Likely auth expired or API changed
+                logging.warning(
+                    f"API meta.code not 200 for court {code}: {res.get('meta')}"
+                )
+                mainten_notify(throttle_seconds=3600)
+                raise RuntimeError("API not available (meta.code != 200)")
 
         except requests.RequestException as e:
-            # Handle the error accordingly. For now, just print the error
-            print(f"Error fetching data for code {code}: {e}")
-            mainten_notify()
+            logging.warning(f"Error fetching data for code {code}: {e}")
+            mainten_notify(throttle_seconds=3600)
+            raise
 
     return ava_slots
 
@@ -197,19 +209,31 @@ def push_notify(content):
             notify_func(content)
 
 
-def mainten_notify():
+def mainten_notify(throttle_seconds: int = 3600):
+    """Send a maintenance notification when AUTHORIZATION likely expires.
+
+    throttle_seconds: avoid sending the same notify too frequently.
     """
-    Send a maintenance notification to Pushdeer when the AUTHORIZATION expires.
-    """
+    global _last_maintain_notify_at
+
+    token = config.get("PUSHDEER_MAINTAIN_TOKEN")
+    if not token:
+        logging.warning("PUSHDEER_MAINTAIN_TOKEN not set; skip maintenance notify")
+        return
+
+    now = datetime.now()
+    if _last_maintain_notify_at and (now - _last_maintain_notify_at).total_seconds() < throttle_seconds:
+        return
+
     try:
         notify_url = notify_config["pushdeer"]["BASE_URL"].format(
-            token=config["PUSHDEER_MAINTAIN_TOKEN"], text="[抢场地]AUTHORIZATION过期了"
+            token=token, text="[抢场地]AUTHORIZATION 可能过期 / API 异常，需要维护"
         )
         r = requests.get(notify_url, timeout=2)
 
-        # Check if the request was successful
         if r.status_code == 200:
             logging.info("Maintenance notification sent successfully.")
+            _last_maintain_notify_at = now
         else:
             logging.warning(
                 f"Failed to send maintenance notification. Status code: {r.status_code}"
@@ -218,8 +242,45 @@ def mainten_notify():
         logging.error(f"Error sending maintenance notification: {e}")
 
 
-if __name__ == "__main__":
-    logging.info("Starting the data fetching process.")
+def _format_slots(slots):
+    if not slots:
+        return ""
+    # stable order for readability
+    slots_sorted = sorted(slots)
+    return "\n".join(slots_sorted)
+
+
+def run_once():
+    """Fetch slots once and notify only new ones."""
+    global _last_notified
+
     available_slots = fetch_data({"S": start_date, "E": end_date})
     logging.info(f"Available slots: {available_slots}")
-    push_notify(available_slots)
+
+    # notify only new slots
+    new_slots = [s for s in available_slots if s not in _last_notified]
+    if new_slots:
+        _last_notified.update(new_slots)
+        push_notify(_format_slots(new_slots))
+
+
+def main_loop():
+    logging.info(
+        f"Starting slots tracker. poll_tier={POLL_TIER} interval={POLL_INTERVAL_SECONDS}s"
+    )
+
+    while True:
+        try:
+            run_once()
+            sleep_s = POLL_INTERVAL_SECONDS
+        except Exception as e:
+            logging.warning(f"Run failed: {e}")
+            sleep_s = ERROR_BACKOFF_SECONDS
+
+        # small jitter to avoid synchronized spikes
+        jitter = random.uniform(0, 3)
+        time_mod.sleep(sleep_s + jitter)
+
+
+if __name__ == "__main__":
+    main_loop()
